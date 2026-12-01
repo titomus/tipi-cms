@@ -63,6 +63,7 @@ try{
         expect($method==='POST'&&$path==='hector/cms/inventory','Hector endpoint');
         expect($headers===['Authorization: Bearer '.$token],'Scoped bearer');
         expect($payload['sequence']===1&&count($payload['documents'])===1,'Complete inventory');
+        expect($payload['write']===false,'Explicit read-only consent transmitted');
         $doc=$payload['documents'][0];
         expect($doc['source_uid']===str_repeat('1',24)&&$doc['has_draft']===true,'Stable source UID and draft flag');
         expect($doc['title']==='Published title'&&$doc['seo_title']==='SEO title'&&$doc['meta_description']==='Meta description','Editorial metadata');
@@ -82,6 +83,15 @@ try{
     try{tipiHectorApply($d,$new,$token);throw new LogicException('Expected opt-in rejection');}
     catch(RuntimeException $ex){expect($ex->getCode()===403,'Explicit opt-in required');}
     tipiHectorWriteSettings($d,true);
+    expect(tipiHubStatus($d)['hector_write']===true&&tipiHubStatus($d)['hector_notification_pending']===true,'Local authorization persists before notification');
+    try{tipiHectorSync($d,$cfg,fn()=>fail('Temporary outage',503));throw new LogicException('Expected outage');}
+    catch(RuntimeException $ex){expect($ex->getCode()===503,'Notification failed safely');}
+    expect(tipiHubStatus($d)['hector_notification_pending']===true,'Pending remains visible');
+    tipiHectorSync($d,$cfg,function($method,$path,$payload){
+        expect($payload['write']===true,'Granted permission transmitted');
+        return ['inventory'=>['platform'=>'tipi_cms','mode'=>'read_only','sequence'=>$payload['sequence'],'count'=>count($payload['documents']),'articles'=>1]];
+    });
+    expect(tipiHubStatus($d)['hector_notification_pending']===false,'Confirmed delivery clears pending');
     $first=tipiHectorApply($d,$new,$token);
     expect($first['status']==='applied'&&$first['mode']==='publish','Native publication');
     expect(tipiHectorApply($d,$new,$token)===$first,'Replay returns identical receipt');
