@@ -345,7 +345,7 @@ final class MiniMarkdown {
   }
 }
 
-const TIPI_VERSION = '0.9.1-preview';
+const TIPI_VERSION = '0.9.2-preview';
 const TIPI_SETUP_HASH = '';
 const TIPI_BUNDLE_B64 = ''; // Populated by the distribution builder.
 const TIPI_RELEASE_PUBLIC_KEY_B64 = ''; // Pinned by the release builder.
@@ -784,13 +784,14 @@ function tipiHectorSync(string $d,array $cfg,?callable $request=null): array {
         $h=tipiHubConfig($d);
         if(empty($h['access_token'])||empty($h['installation_uid']))fail('Connectez d’abord votre site au Tipi',409);
         $sequence=(int)($h['hector_sequence']??0)+1;
-        $payload=['site_url'=>$cfg['url'],'installation_uid'=>$h['installation_uid'],'sequence'=>$sequence,'direct_api'=>1,'documents'=>tipiHectorDocuments($d)];
+        $payload=['site_url'=>$cfg['url'],'installation_uid'=>$h['installation_uid'],'sequence'=>$sequence,'direct_api'=>1,'write'=>!empty($h['hector_write']),'documents'=>tipiHectorDocuments($d)];
         if(strlen(json_encode($payload,JSON_THROW_ON_ERROR))>750000)fail('Inventaire trop volumineux : synchronisation par lots nécessaire',413);
         // Reserve the sequence before sending. A lost response cannot replay an older snapshot.
         $h['hector_sequence']=$sequence;jwrite($d.'/hub.json',$h);
         $result=$request('POST','hector/cms/inventory',$payload,['Authorization: Bearer '.$h['access_token']])['inventory']??[];
         if(($result['platform']??'')!=='tipi_cms'||($result['mode']??'')!=='read_only'||(int)($result['sequence']??0)!==$sequence||(int)($result['count']??-1)!==count($payload['documents']))fail('Hector n’a pas confirmé l’inventaire complet',502);
         $h['hector_sync']=['count'=>(int)$result['count'],'articles'=>(int)($result['articles']??0),'synced_at'=>(string)($result['synced_at']??gmdate(DATE_ATOM))];
+        unset($h['hector_notification_pending']);
         jwrite($d.'/hub.json',$h);
         return $h['hector_sync'];
     });
@@ -800,7 +801,7 @@ function tipiHectorSync(string $d,array $cfg,?callable $request=null): array {
 function tipiHectorWriteSettings(string $d,bool $enabled): void {
     locked($d,function()use($d,$enabled){
         $h=tipiHubConfig($d);if(empty($h['access_token']))fail('Connectez d’abord le site',409);
-        $h['hector_write']=$enabled;jwrite($d.'/hub.json',$h);
+        $h['hector_write']=$enabled;$h['hector_notification_pending']=true;jwrite($d.'/hub.json',$h);
     });
 }
 function tipiHectorApply(string $d,array $command,string $token,bool $direct=false): array {
@@ -1033,7 +1034,7 @@ function tipiHubBinding(array $h): string {return substr(hash('sha256',($h['inst
 function tipiHubConsent(array $h): bool {return tipiHubEnabled($h)&&hash_equals(tipiHubBinding($h).'.yes',(string)($_COOKIE['tipi_metrics_consent']??''));}
 function tipiHubStatus(string $d): array {
     $h=tipiHubConfig($d);
-    return ['mode'=>!empty($h['access_token'])?'paired':(tipiHubEnabled($h)?'manual':'disconnected'),'analytics'=>tipiHubEnabled($h),'optimize'=>tipiHubEnabled($h)&&!empty($h['optimize']),'consent'=>'explicit_opt_in','html_contract'=>'data-ta-event / data-ta-revenue / data-ta-meta-*','javascript'=>'Tipi.track(name, meta) delegates to TipiAnalitycs.event','php'=>'Tipi::track(name, meta, stable_reference) queues confirmed public POST events after consent','server_queue_pending'=>count(glob($d.'/hub-outbox/*.json')?:[]),'pairing_ready'=>true,'hector_sync'=>$h['hector_sync']??null,'revenue_provider_ready'=>false];
+    return ['mode'=>!empty($h['access_token'])?'paired':(tipiHubEnabled($h)?'manual':'disconnected'),'analytics'=>tipiHubEnabled($h),'optimize'=>tipiHubEnabled($h)&&!empty($h['optimize']),'consent'=>'explicit_opt_in','html_contract'=>'data-ta-event / data-ta-revenue / data-ta-meta-*','javascript'=>'Tipi.track(name, meta) delegates to TipiAnalitycs.event','php'=>'Tipi::track(name, meta, stable_reference) queues confirmed public POST events after consent','server_queue_pending'=>count(glob($d.'/hub-outbox/*.json')?:[]),'pairing_ready'=>true,'hector_sync'=>$h['hector_sync']??null,'hector_write'=>!empty($h['hector_write']),'hector_notification_pending'=>!empty($h['hector_notification_pending']),'revenue_provider_ready'=>false];
 }
 function tipiHubSettings(string $d,array $post): void {
     $key=trim((string)($post['tracker_key']??''));
@@ -1063,8 +1064,12 @@ function tipiHubPanel(string $d): string {
     if(!empty($h['access_token'])){
         $sync=$h['hector_sync']??[];
         $connect.='<p>Site associé au Hub #'.(int)$h['site_id'].'.</p><form method="post">'.csrf().'<button name="action" value="hub_refresh">Vérifier la connexion</button></form>';
-        $connect.='<h3>Hector : synchronisation éditoriale</h3><p>'.(!empty($sync['synced_at'])?(int)$sync['count'].' document(s), dont '.(int)$sync['articles'].' article(s), synchronisés le '.e($sync['synced_at']):'Aucun inventaire transmis à Hector.').'</p><form method="post">'.csrf().'<button name="action" value="hector_sync">Activer / actualiser la connexion éditoriale Hector</button></form>';
-        $connect.='<form method="post">'.csrf().'<label><input type="checkbox" name="hector_write" '.(!empty($h['hector_write'])?'checked':'').'> Autoriser Hector à créer des articles, pages, catégories et modifier les contenus éditoriaux (brouillons ou publications)</label><button name="action" value="hector_write_save">Enregistrer les droits Hector</button></form><form method="post">'.csrf().'<button name="action" value="hector_run">Traitement manuel de secours (ancienne connexion)</button></form>';
+        $enabled=!empty($h['hector_write']);$pending=!empty($h['hector_notification_pending']);
+        $connect.='<section style="margin:22px 0;padding:20px;border:2px solid '.($enabled?'#32845b':'#d69a42').';border-radius:12px;background:'.($enabled?'#f0faf3':'#fff9ed').';color:#20382b"><h3 style="margin-top:0">Hector, votre directeur éditorial</h3><p><strong>'.($enabled?'Écriture autorisée sur ce CMS':'Lecture seule : Hector ne peut pas intervenir').'</strong></p><p>'.(!empty($sync['synced_at'])?(int)$sync['count'].' document(s), dont '.(int)$sync['articles'].' article(s), inventaire transmis le '.e($sync['synced_at']):'Aucun inventaire transmis à Hector.').'</p>';
+        $connect.='<p>Autorisez Hector à créer et modifier les contenus éditoriaux, y compris les catégories, selon le mode de validation choisi dans le Tipi. Le CMS ne change pas ce mode. Vous pouvez retirer cette autorisation à tout moment.</p>';
+        if($pending)$connect.='<p role="status"><strong>Autorisation locale enregistrée. Transmission au Tipi à réessayer.</strong></p>';
+        $connect.='<form method="post">'.csrf().($enabled?'<button class="secondary" name="action" value="hector_disable">Retirer les droits d’écriture</button>':'<button name="action" value="hector_enable">Autoriser Hector à intervenir sur mon site</button>').'</form><form method="post">'.csrf().'<button class="secondary" name="action" value="hector_sync">Actualiser la connexion et les droits</button></form><p><a href="'.TIPI_HUB_ORIGIN.'/dashboard/site/atelier/contenus?site_id='.(int)$h['site_id'].'">Choisir le mode éditorial dans le Tipi</a></p></section>';
+        $connect.='<details><summary>Options avancées</summary><form method="post">'.csrf().'<button class="secondary" name="action" value="hector_run">Traitement manuel de secours (ancienne connexion)</button></form></details>';
     }elseif(!empty($pairing['public_id'])){
         $connect.='<p>Code à saisir sur le Hub : <strong>'.e($pairing['pairing_code']).'</strong></p><p><a target="_blank" rel="noopener noreferrer" href="'.TIPI_HUB_ORIGIN.'/plugin/autoriser?pairing='.rawurlencode($pairing['public_id']).'">Autoriser ce site dans le Hub</a></p><form method="post">'.csrf().'<button name="action" value="hub_pair_finish">Terminer la connexion</button><button class="secondary" name="action" value="hub_pair_start">Nouvelle demande</button></form>';
     }else{
@@ -1501,7 +1506,12 @@ function admin(string $d,array $cfg): void {
             require_once $bridge;
             tipiAdminAction($d,$cfg,$act,$_POST);redirect('/admin?connections=1');
         }
-        if($act==='hector_write_save'){tipiHectorWriteSettings($d,isset($_POST['hector_write']));redirect('/admin?hub=1');}
+        if(in_array($act,['hector_write_save','hector_enable','hector_disable'],true)){
+            tipiHectorWriteSettings($d,$act==='hector_enable'||($act==='hector_write_save'&&isset($_POST['hector_write'])));
+            // Commit the local consent first. A Hub outage must never undo a revocation.
+            try{tipiHectorSync($d,$cfg);}catch(Throwable $error){error_log('Tipi CMS: notification Hector en attente');}
+            redirect('/admin?hub=1');
+        }
         if($act==='hector_run'){tipiHectorRun($d,$cfg);redirect('/admin?hub=1');}
         if($act==='hector_sync'){tipiHectorSync($d,$cfg);redirect('/admin?hub=1');}
         if(in_array($act,['hub_save','hub_disconnect','hub_flush','hub_pair_start','hub_pair_finish','hub_refresh'],true)){
