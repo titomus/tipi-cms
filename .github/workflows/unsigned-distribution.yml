@@ -1,0 +1,29 @@
+name: Prepare unsigned CMS distribution
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/unsigned-distribution.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned template and source snapshot
+        run: |
+          php -v
+          php scripts/build-distribution.php /tmp/tipi-install-template.txt
+          php -l /tmp/tipi-install-template.txt
+          mkdir -p /tmp/tipi-release-input
+          cp /tmp/tipi-install-template.txt /tmp/tipi-release-input/
+          git archive --format=zip -o /tmp/tipi-release-input/source.zip HEAD
+          (cd /tmp/tipi-release-input && sha256sum tipi-install-template.txt source.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tipi-cms-unsigned-release-input
+          path: /tmp/tipi-release-input/
+          retention-days: 3
+          if-no-files-found: error
