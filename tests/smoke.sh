@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+php tests/redirects.php
 ROOT="$(mktemp -d)"
 PID=""
 trap 'if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; fi; rm -rf "$ROOT"' EXIT
@@ -29,6 +30,19 @@ CSRF=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' "$ROOT/form")
 curl -fsS -b "$COOKIE" -c "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'password=preview-password-123' "$BASE/admin" >/dev/null
 curl -fsS -b "$COOKIE" -c "$COOKIE" "$BASE/admin" >"$ROOT/form"
 CSRF=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' "$ROOT/form")
+# Owner approval writes only the managed Apache block.
+cp .htaccess "$ROOT/apache-original"
+HASH=$(php -r 'echo hash_file("sha256",".htaccess");')
+test "$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'action=redirects_apply' --data-urlencode 'redirect_rules=/old-url /blog/bienvenue' --data-urlencode "expected=$HASH" --data-urlencode 'owner_password=bad-password' "$BASE/admin")" = 403
+cmp .htaccess "$ROOT/apache-original"
+curl -fsS -b "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'action=redirects_apply' --data-urlencode 'redirect_rules=/old-url /blog/bienvenue' --data-urlencode "expected=$HASH" --data-urlencode 'owner_password=preview-password-123' "$BASE/admin" >/dev/null
+grep -Fq 'RewriteRule ^old-url/?$ /blog/bienvenue [R=301,L]' .htaccess
+test "$(find "$TIPI_DATA_DIR/redirect-history" -type f | wc -l)" = 1
+test "$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'action=redirects_apply' --data-urlencode 'redirect_rules=' --data-urlencode "expected=$HASH" --data-urlencode 'owner_password=preview-password-123' "$BASE/admin")" = 409
+HASH=$(php -r 'echo hash_file("sha256",".htaccess");')
+curl -fsS -b "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'action=redirects_apply' --data-urlencode 'redirect_rules=' --data-urlencode "expected=$HASH" --data-urlencode 'owner_password=preview-password-123' "$BASE/admin" >/dev/null
+cmp .htaccess "$ROOT/apache-original"
+
 curl -fsS -b "$COOKIE" --data-urlencode "csrf=$CSRF" --data-urlencode 'action=rotate' "$BASE/admin" >"$ROOT/token"
 TOKEN=$(sed -n 's/.*<pre>\([a-f0-9]\{64\}\)<\/pre>.*/\1/p' "$ROOT/token")
 test -n "$TOKEN"
