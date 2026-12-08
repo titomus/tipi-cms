@@ -514,7 +514,7 @@ function tipiBridgeDispatch(array $request,array $principal,array $system,string
             return tipiToolResult($id,$info);
         }
         if(!$canRead)return tipiToolError($id,'Scope app:read requis');
-        if(in_array($name,['cms_save_draft','cms_publish','cms_update_design','cms_delete_page','cms_delete_pages','cms_restore_page'],true)&&!$canWrite)return tipiToolError($id,'Scope app:write requis');
+        if(in_array($name,['cms_save_draft','cms_publish','cms_update_design','cms_delete_page','cms_delete_pages','cms_restore_page','cms_prepare_redirects'],true)&&!$canWrite)return tipiToolError($id,'Scope app:write requis');
         // OAuth permissions are derived from the live profile and consented scopes, independently of legacy Bearer keys.
         try{return tipiToolResult($id,mcpCall($data,$cfg,$name,$args));}
         catch(Throwable $ex){return tipiToolError($id,$ex instanceof RuntimeException&&$ex->getCode()<500?$ex->getMessage():'Action éditoriale indisponible');}
