@@ -1484,6 +1484,116 @@ function tipiMaintenancePanel(string $d): string {
     return '<h1>Maintenance</h1><div class="panel"><h2>Version '.e(TIPI_VERSION).'</h2><p>Le noyau ne peut être mis à jour que depuis une distribution signée par Le Tipi. Une copie du noyau précédent est conservée en privé.</p>'.$update.$rollback.'</div><div class="panel"><h2>Exporter les contenus</h2><p>Pages, articles, brouillons et historiques. Ne contient ni les identifiants, ni le coffre OAuth, ni les données métier. Conservez ce fichier en lieu sûr. La restauration complète n’est pas encore disponible.</p>'.$form.'<button name="action" value="maintenance_export">Télécharger mes contenus</button></form></div>';
 }
 
+
+/** Redirections SEO : seul ce bloc Apache est administrable. Aucun texte Apache fourni par le client. */
+function tipiRedirectPath(string $path,bool $source): string {
+    if(strlen($path)>220||!preg_match('~^/(?:[a-z0-9][a-z0-9_-]{0,99}(?:/[a-z0-9][a-z0-9_-]{0,99})*/?)?$~D',$path))fail('Chemin local invalide : '.$path);
+    $path=rtrim($path,'/')?:'/';
+    if(($source&&in_array($path,['/','/home'],true))||preg_match('~^/(?:admin|api|mcp|apps|assets|codegraft|codegraft-api|tipi-install[^/]*|robots|sitemap|404)(?:/|$)~D',$path))fail('Chemin réservé : '.$path);
+    return $path;
+}
+function tipiRedirectBlock(array $rules,string $nl): string {
+    if(!$rules)return '';
+    $lines=['# BEGIN TIPI SEO REDIRECTS'];
+    foreach($rules as $r){
+        $lines[]='RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$';
+        $lines[]='RewriteRule ^'.ltrim($r['source'],'/').'/?$ '.$r['target'].' [R=301,L]';
+    }
+    $lines[]='# END TIPI SEO REDIRECTS';
+    return implode($nl,$lines).$nl;
+}
+function tipiRedirectExtract(string $raw): array {
+    $begin='# BEGIN TIPI SEO REDIRECTS';$end='# END TIPI SEO REDIRECTS';
+    $nl=str_contains($raw,"\r\n")?"\r\n":"\n";
+    $a=substr_count($raw,$begin);$b=substr_count($raw,$end);
+    if($a===0&&$b===0)return ['rules'=>[],'base'=>$raw,'nl'=>$nl];
+    if($a!==1||$b!==1||!preg_match('~^# BEGIN TIPI SEO REDIRECTS\r?\n(.*?)^# END TIPI SEO REDIRECTS(?:\r?\n|$)~ms',$raw,$m,PREG_OFFSET_CAPTURE))fail('Bloc de redirections incohérent ; intervention manuelle requise',409);
+    $lines=explode("\n",str_replace("\r\n","\n",rtrim($m[1][0],"\r\n")));$rules=[];
+    if($lines!==['']){
+        if(count($lines)%2!==0)fail('Bloc de redirections invalide',409);
+        for($i=0;$i<count($lines);$i+=2){
+            if($lines[$i]!=='RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$'||!preg_match('~^RewriteRule \^([a-z0-9_/-]+)/\?\$ (/[a-z0-9_/-]*) \[R=301,L\]$~D',$lines[$i+1],$v))fail('Bloc modifié hors du gestionnaire',409);
+            $rules[]=['source'=>tipiRedirectPath('/'.$v[1],true),'target'=>tipiRedirectPath($v[2],false)];
+        }
+    }
+    if(tipiRedirectBlock($rules,$nl)!==$m[0][0])fail('Bloc de redirections non conforme',409);
+    return ['rules'=>$rules,'base'=>substr_replace($raw,'',$m[0][1],strlen($m[0][0])),'nl'=>$nl];
+}
+function tipiRedirectPlan(string $raw,array $rules,array $published): array {
+    if(!array_is_list($rules)||count($rules)>500)fail('Maximum 500 redirections exactes');
+    $existing=tipiRedirectExtract($raw);
+    $live=[];foreach($published as $slug=>$meta)$live[pageurl((string)$slug)]=true;
+    $clean=[];$sources=[];
+    foreach($rules as $r){
+        if(!is_array($r)||count($r)!==2||!is_string($r['source']??null)||!is_string($r['target']??null))fail('Chaque redirection requiert source et target');
+        $source=tipiRedirectPath($r['source'],true);$target=tipiRedirectPath($r['target'],false);
+        if($source===$target||isset($sources[$source]))fail('Boucle ou source dupliquée : '.$source);
+        if(isset($live[$source]))fail('La source est une page publiée : '.$source,409);
+        if(!isset($live[$target]))fail('Destination non publiée : '.$target,409);
+        $sources[$source]=true;$clean[]=['source'=>$source,'target'=>$target];
+    }
+    foreach($clean as $r)if(isset($sources[$r['target']]))fail('Chaîne de redirections interdite');
+    usort($clean,static fn($a,$b)=>strcmp($a['source'],$b['source']));
+    $base=$existing['base'];$anchor='~^RewriteRule \^ index\.php \[L,QSA\](?=\r?$)~m';
+    if(!preg_match('~^RewriteEngine On\r?$~mi',$base)||preg_match_all($anchor,$base)!==1)fail('Règles Apache Tipi non reconnues ; aucune modification',409);
+    $new=preg_replace_callback($anchor,static fn($m)=>tipiRedirectBlock($clean,$existing['nl']).$m[0],$base,1);
+    if(!is_string($new))fail('Génération impossible',500);
+    return ['rules'=>$clean,'previous'=>$existing['rules'],'content'=>$new,'sha256'=>hash('sha256',$raw),'next_sha256'=>hash('sha256',$new)];
+}
+function tipiRedirectRead(string $path): string {
+    clearstatcache(true,$path);
+    if(is_link($path)||!is_file($path)||!is_readable($path)||filesize($path)>262144)fail('.htaccess inaccessible ou non conforme',409);
+    $raw=file_get_contents($path);if(!is_string($raw))fail('Lecture Apache impossible',409);return $raw;
+}
+function tipiRedirectSnapshot(): array {
+    $raw=tipiRedirectRead(__DIR__.'/.htaccess');$state=tipiRedirectExtract($raw);
+    return ['rules'=>$state['rules'],'sha256'=>hash('sha256',$raw)];
+}
+function tipiRedirectSave(string $d,array $rules,string $expected): array {
+    return locked($d,static function()use($d,$rules,$expected){
+        $path=__DIR__.'/.htaccess';$raw=tipiRedirectRead($path);$plan=tipiRedirectPlan($raw,$rules,inventory($d));
+        if(!hash_equals($plan['sha256'],$expected))fail('.htaccess a changé : rechargez la page',409);
+        if($plan['sha256']===$plan['next_sha256'])return ['status'=>'unchanged','rules'=>$plan['rules']];
+        $mode=fileperms($path);if($mode===false||!is_writable(__DIR__))fail('Apache non modifiable',409);
+        // Sauvegarde hors racine publique, avant tout remplacement.
+        $backup=gmdate('YmdHis').'-'.bin2hex(random_bytes(6));
+        atomic($d.'/redirect-history/'.$backup.'.htaccess',$raw);
+        $tmp=tempnam(__DIR__,'.tipi-redirect-');
+        if($tmp===false)fail('Création du fichier temporaire impossible',500);
+        try{
+            if(file_put_contents($tmp,$plan['content'])!==strlen($plan['content'])||!chmod($tmp,$mode&0777))fail('Écriture Apache impossible',500);
+            if(!hash_equals($expected,hash('sha256',tipiRedirectRead($path))))fail('.htaccess a changé pendant la modification',409);
+            if(!rename($tmp,$path))fail('Remplacement Apache impossible',500);
+        }finally{if(is_file($tmp))unlink($tmp);}
+        return ['status'=>'applied','rules'=>$plan['rules'],'backup'=>$backup,'sha256'=>$plan['next_sha256']];
+    });
+}
+function tipiRedirectText(array $rules): string {
+    return implode("\n",array_map(static fn($r)=>$r['source'].' '.$r['target'],$rules));
+}
+function tipiRedirectParseText(string $text): array {
+    if(strlen($text)>220000)fail('Liste trop longue');
+    $rules=[];foreach(preg_split('~\r?\n~',$text) as $line){
+        $line=trim($line);if($line==='')continue;
+        if(!preg_match('~^(\S+)[ \t]+(\S+)$~D',$line,$m))fail('Une source et une destination par ligne');
+        $rules[]=['source'=>$m[1],'target'=>$m[2]];
+    }return $rules;
+}
+function tipiRedirectStage(string $d,array $rules,string $expected): array {
+    return locked($d,static function()use($d,$rules,$expected){
+        $raw=tipiRedirectRead(__DIR__.'/.htaccess');$p=tipiRedirectPlan($raw,$rules,inventory($d));
+        if(!hash_equals($p['sha256'],$expected))fail('.htaccess a changé : relire les redirections',409);
+        jwrite($d.'/redirect-proposal.json',['rules'=>$p['rules'],'expected_sha256'=>$p['sha256'],'created_at'=>gmdate('c')]);
+        return ['status'=>'pending_owner_approval','rules'=>$p['rules'],'previous'=>$p['previous'],'admin_url'=>'/admin?redirects=1','sha256'=>$p['sha256']];
+    });
+}
+function tipiRedirectPanel(string $d): string {
+    $state=tipiRedirectSnapshot();$pending=jread($d.'/redirect-proposal.json');$valid=isset($pending['rules'],$pending['expected_sha256'])&&hash_equals($state['sha256'],(string)$pending['expected_sha256']);
+    $text=tipiRedirectText($valid?$pending['rules']:$state['rules']);
+    $notice=$valid?'<p><strong>Proposition en attente :</strong> '.e((string)$pending['created_at']).'. Vérifiez les règles avant de confirmer.</p>':($pending?'<p>La proposition est obsolète ; préparez-la à nouveau.</p>':'');
+    return '<h1>Redirections SEO</h1><p>Redirections HTTP 301 exactes, pour les anciennes URL vers des pages publiées. Les autres directives Apache sont conservées. Les requêtes GET et HEAD sont redirigées.</p><div class="panel"><h2>Règles actuellement actives</h2><pre>'.e(tipiRedirectText($state['rules'])?:'Aucune').'</pre></div>'.$notice.'<form method="post" action="/admin">'.csrf().'<input type="hidden" name="expected" value="'.e($state['sha256']).'"><label>Une règle par ligne : /ancienne-url /nouvelle-url<textarea name="redirect_rules" rows="12">'.e($text).'</textarea></label><p>Cette liste remplace uniquement le bloc Tipi. Une liste vide le retire. Une sauvegarde privée est créée avant modification.</p>'.field('owner_password','Confirmez votre mot de passe','','password').'<button name="action" value="redirects_apply">Valider et écrire dans .htaccess</button></form>';
+}
+
 function admin(string $d,array $cfg): void {
     sessionStart(); header('Cache-Control: no-store'); header('X-Robots-Tag: noindex, nofollow');
     $post=$_SERVER['REQUEST_METHOD']==='POST';
@@ -1498,6 +1608,11 @@ function admin(string $d,array $cfg): void {
             if($act==='maintenance_export')tipiEditorialBackup($d);
             if($act==='maintenance_rollback'){tipiCoreRollback($d);redirect('/admin?maintenance=1');}
             $release=tipiReleaseFetch();tipiCoreUpdate($d,$release);redirect('/admin?maintenance=1');
+        }
+        if($act==='redirects_apply'){
+            if(!password_verify((string)($_POST['owner_password']??''),$cfg['password_hash']))fail('Mot de passe incorrect',403);
+            tipiRedirectSave($d,tipiRedirectParseText((string)($_POST['redirect_rules']??'')),(string)($_POST['expected']??''));
+            redirect('/admin?redirects=1');
         }
         if($act==='logout'){$_SESSION=[];session_destroy();redirect('/admin');}
         if(in_array($act,['ai_profile','ai_approval_mode','ai_deploy','ai_rollback','ai_revoke','ai_approve_module','ai_enable_contacts'],true)){
@@ -1577,8 +1692,9 @@ function admin(string $d,array $cfg): void {
         else fail('Action inconnue');
         redirect('/admin?edit='.rawurlencode($slug));
     }
-    $nav='<a href="/admin">Contenus</a><a href="/admin?settings=1">Apparence</a><a href="/admin?connections=1">Assistant IA</a><a href="/admin?hub=1">Le Tipi</a><a href="/admin?maintenance=1">Maintenance</a><a href="/">Voir le site</a><form method="post" action="/admin" style="display:inline">'.csrf().'<button class="secondary" name="action" value="logout">Déconnexion</button></form>';
+    $nav='<a href="/admin">Contenus</a><a href="/admin?settings=1">Apparence</a><a href="/admin?connections=1">Assistant IA</a><a href="/admin?hub=1">Le Tipi</a><a href="/admin?redirects=1">Redirections SEO</a><a href="/admin?maintenance=1">Maintenance</a><a href="/">Voir le site</a><form method="post" action="/admin" style="display:inline">'.csrf().'<button class="secondary" name="action" value="logout">Déconnexion</button></form>';
     if(function_exists('tipiAppNav'))$nav.=tipiAppNav(tipiRuntimeRoot($d),$cfg,true);
+    if(isset($_GET['redirects'])){shell('Redirections SEO',tipiRedirectPanel($d),'',$nav);return;}
     if(isset($_GET['maintenance'])){shell('Maintenance',tipiMaintenancePanel($d),'',$nav);return;}
     if(isset($_GET['hub'])){shell('Le Tipi',tipiHubPanel($d),'',$nav);return;}
     if(isset($_GET['settings'])){
@@ -1657,6 +1773,8 @@ function mcpTools(): array {
         $tool('cms_tracking_info','Lit le contrat de tracking natif, état local et conventions HTML/JS/PHP. Ne retourne aucune clé.',$empty,true),
         $tool('cms_get_design','Lire palette, disposition, CSS personnalisé et empreinte',$empty,true),
         $tool('cms_update_design','Modifier le design public (palette, disposition, CSS responsive) sans toucher au noyau. Utiliser le SHA de cms_get_design.',$input(['expected_sha256'=>$hash,'name'=>['type'=>'string'],'theme'=>['type'=>'string','enum'=>['forest','ink','sand']],'accent'=>['type'=>'string'],'layout'=>['type'=>'string','enum'=>['classic','wide','centered','editorial']],'custom_css'=>['type'=>'string']],['expected_sha256']),false),
+        $tool('cms_list_redirects','Liste uniquement les redirections SEO gérées par Tipi et l’empreinte du fichier Apache.',$empty,true),
+        $tool('cms_prepare_redirects','Prépare la liste complète de redirections 301 exactes. Ne modifie pas .htaccess ; le propriétaire valide dans /admin?redirects=1.',$input(['expected_sha256'=>$hash,'rules'=>['type'=>'array','maxItems'=>500,'items'=>$input(['source'=>['type'=>'string'],'target'=>['type'=>'string']],['source','target'])]],['expected_sha256','rules']),false),
         $tool('cms_list_pages','Liste les documents avec leur état et empreinte',$empty,true),
         $tool('cms_read_page','Lit le brouillon ou le document publié',$input(['slug'=>$slug],['slug']),true),
         $tool('cms_save_draft','Crée ou modifie un brouillon privé. Requiert écriture.',$input(['slug'=>$slug,'raw'=>$raw,'expected_sha256'=>$hash],['slug','raw','expected_sha256']),false),
@@ -1668,6 +1786,12 @@ function mcpTools(): array {
     ];
 }
 function mcpCall(string $d,array $cfg,string $name,array $args): array {
+    if($name==='cms_list_redirects')return tipiRedirectSnapshot();
+    if($name==='cms_prepare_redirects'){
+        if(empty($cfg['mcp_write'])||empty($cfg['mcp_publish']))fail('Permission de publication requise',403);
+        if(!is_array($args['rules']??null)||!is_string($args['expected_sha256']??null))fail('rules et expected_sha256 requis');
+        return tipiRedirectStage($d,$args['rules'],$args['expected_sha256']);
+    }
     if($name==='cms_tracking_info')return tipiHubStatus($d);
     if($name==='cms_get_design')return ['design'=>siteDesign($cfg),'sha256'=>designHash($cfg)];
     if($name==='cms_update_design'){
